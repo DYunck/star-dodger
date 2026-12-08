@@ -1,0 +1,314 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Star Dodger</title>
+<style>
+  :root { --bg:#0b1020; --panel:#141b33; --text:#e8ecff; --muted:#8b94b8; --accent:#ffd166; --danger:#ef476f; --ok:#06d6a0; }
+  * { box-sizing:border-box; }
+  html,body { margin:0; height:100%; background:var(--bg); color:var(--text); font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; overflow:hidden; touch-action:none; }
+  #wrap { position:relative; width:100%; height:100%; display:flex; align-items:center; justify-content:center; }
+  canvas { display:block; background:radial-gradient(ellipse at top,#1a2350,#0b1020 70%); border-radius:12px; max-width:100%; max-height:100%; }
+  #hud { position:absolute; top:12px; left:0; right:0; text-align:center; font-weight:700; font-size:20px; pointer-events:none; text-shadow:0 2px 6px #000; }
+  .overlay { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; padding:16px; }
+  .card { background:var(--panel); border:1px solid #2a3566; border-radius:16px; padding:22px; width:100%; max-width:360px; text-align:center; box-shadow:0 10px 40px #0008; max-height:100%; overflow:auto; }
+  h1 { margin:0 0 6px; font-size:28px; color:var(--accent); }
+  h2 { margin:0 0 8px; font-size:22px; }
+  p { margin:6px 0; color:var(--muted); }
+  .big { font-size:40px; font-weight:800; color:var(--text); margin:8px 0; }
+  button { background:var(--accent); color:#1a1a1a; border:0; border-radius:10px; padding:12px 18px; font-size:16px; font-weight:700; cursor:pointer; width:100%; margin-top:10px; }
+  button.secondary { background:transparent; color:var(--text); border:1px solid #3a4680; }
+  button:disabled { opacity:.5; cursor:default; }
+  input { width:100%; padding:12px; border-radius:10px; border:1px solid #3a4680; background:#0e1430; color:var(--text); font-size:16px; margin-top:10px; }
+  ol { text-align:left; padding-left:28px; margin:10px 0; }
+  li { padding:4px 0; display:flex; justify-content:space-between; gap:8px; }
+  li span:first-child { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  li.me { color:var(--accent); font-weight:700; }
+  .msg { min-height:20px; font-size:14px; }
+  .err { color:var(--danger); } .good { color:var(--ok); }
+  .hidden { display:none; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="c"></canvas>
+  <div id="hud" class="hidden">Score: <span id="score">0</span></div>
+
+  <div id="start" class="overlay">
+    <div class="card">
+      <h1>Star Dodger</h1>
+      <p>Dodge the meteors. Grab the gold stars for bonus points.</p>
+      <p>Drag with your finger, or use the arrow keys / A and D.</p>
+      <button id="playBtn">Play</button>
+      <button id="boardBtn" class="secondary">High scores</button>
+      <p id="modeNote" class="msg"></p>
+    </div>
+  </div>
+
+  <div id="over" class="overlay hidden">
+    <div class="card">
+      <h2>Game over</h2>
+      <div class="big" id="finalScore">0</div>
+      <div id="submitBox">
+        <input id="name" maxlength="16" placeholder="Your name" autocomplete="nickname">
+        <button id="submitBtn">Post my score</button>
+      </div>
+      <p id="submitMsg" class="msg"></p>
+      <button id="againBtn" class="secondary">Play again</button>
+    </div>
+  </div>
+
+  <div id="board" class="overlay hidden">
+    <div class="card">
+      <h2>High scores</h2>
+      <ol id="boardList"><li>Loading…</li></ol>
+      <p id="boardMsg" class="msg"></p>
+      <button id="boardPlay">Play</button>
+      <button id="boardBack" class="secondary">Back</button>
+    </div>
+  </div>
+</div>
+
+<script>
+(() => {
+  // ===== SETTINGS =====
+  // Paste your Smartsheet form link between the quotes (Form > Share > copy link).
+  const FORM_URL = '';
+  // The leaderboard file the GitHub Action refreshes every few minutes.
+  const BOARD_URL = 'leaderboard.json';
+  // ====================
+
+  // A simple check value so hand-edited scores are easy to spot. Must match scripts/update-leaderboard.mjs.
+  function checkCode(score, seconds) {
+    let h = 5381; const s = score + '|' + seconds + '|star-dodger';
+    for (let i = 0; i < s.length; i++) h = ((h * 33) ^ s.charCodeAt(i)) >>> 0;
+    return h.toString(36);
+  }
+
+  const $ = id => document.getElementById(id);
+  const canvas = $('c'), ctx = canvas.getContext('2d');
+  let W = 400, H = 640, dpr = 1;
+
+  function resize() {
+    const maxW = Math.min(window.innerWidth, 480), maxH = window.innerHeight;
+    W = maxW; H = Math.min(maxH, maxW * 1.7);
+    dpr = window.devicePixelRatio || 1;
+    canvas.width = W * dpr; canvas.height = H * dpr;
+    canvas.style.width = W + 'px'; canvas.style.height = H + 'px';
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  window.addEventListener('resize', resize); resize();
+
+  // ---------- game state ----------
+  let player, meteors, stars, particles, score, elapsed, spawnT, starT, running, lastT, keys = {}, pointerX = null;
+  let bgStars = Array.from({length: 70}, () => ({x: Math.random(), y: Math.random(), s: Math.random() * 1.5 + .3}));
+
+  function reset() {
+    player = {x: W / 2, y: H - 70, r: 16};
+    meteors = []; stars = []; particles = [];
+    score = 0; elapsed = 0; spawnT = 0; starT = 1.5;
+  }
+
+  function start() {
+    reset(); running = true; lastT = performance.now();
+    show(null); $('hud').classList.remove('hidden');
+    requestAnimationFrame(loop);
+  }
+
+  function loop(t) {
+    if (!running) return;
+    const dt = Math.min((t - lastT) / 1000, 0.05); lastT = t;
+    update(dt); draw();
+    requestAnimationFrame(loop);
+  }
+
+  function update(dt) {
+    elapsed += dt;
+    const difficulty = 1 + elapsed / 20;
+
+    // movement
+    const speed = 340;
+    if (keys.left) player.x -= speed * dt;
+    if (keys.right) player.x += speed * dt;
+    if (pointerX !== null) player.x += (pointerX - player.x) * Math.min(1, dt * 14);
+    player.x = Math.max(player.r, Math.min(W - player.r, player.x));
+
+    // spawn meteors
+    spawnT -= dt;
+    if (spawnT <= 0) {
+      const r = 10 + Math.random() * 18;
+      meteors.push({x: r + Math.random() * (W - 2 * r), y: -r, r, vy: (120 + Math.random() * 120) * difficulty, rot: Math.random() * 6, vr: (Math.random() - .5) * 4});
+      spawnT = Math.max(0.18, 0.75 / difficulty);
+    }
+    // spawn bonus stars
+    starT -= dt;
+    if (starT <= 0) {
+      stars.push({x: 20 + Math.random() * (W - 40), y: -12, r: 11, vy: 150, t: 0});
+      starT = 2 + Math.random() * 2;
+    }
+
+    meteors.forEach(m => { m.y += m.vy * dt; m.rot += m.vr * dt; });
+    stars.forEach(s => { s.y += s.vy * dt; s.t += dt; });
+    meteors = meteors.filter(m => m.y < H + 40);
+    stars = stars.filter(s => s.y < H + 20);
+
+    // collisions
+    for (const m of meteors) {
+      if (Math.hypot(m.x - player.x, m.y - player.y) < m.r * 0.85 + player.r * 0.8) return gameOver();
+    }
+    for (let i = stars.length - 1; i >= 0; i--) {
+      const s = stars[i];
+      if (Math.hypot(s.x - player.x, s.y - player.y) < s.r + player.r) {
+        score += 50; burst(s.x, s.y, '#ffd166'); stars.splice(i, 1);
+      }
+    }
+
+    score += dt * 10;
+    particles.forEach(p => { p.x += p.vx * dt; p.y += p.vy * dt; p.life -= dt; });
+    particles = particles.filter(p => p.life > 0);
+    bgStars.forEach(b => { b.y += b.s * dt * 0.05; if (b.y > 1) b.y = 0; });
+    $('score').textContent = Math.floor(score);
+  }
+
+  function burst(x, y, color) {
+    for (let i = 0; i < 14; i++) {
+      const a = Math.random() * Math.PI * 2, v = 60 + Math.random() * 140;
+      particles.push({x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v, life: .6, color});
+    }
+  }
+
+  function draw() {
+    ctx.clearRect(0, 0, W, H);
+    ctx.fillStyle = '#ffffff';
+    bgStars.forEach(b => { ctx.globalAlpha = b.s / 2; ctx.fillRect(b.x * W, b.y * H, b.s, b.s); });
+    ctx.globalAlpha = 1;
+
+    // bonus stars
+    stars.forEach(s => drawStar(s.x, s.y, s.r * (1 + Math.sin(s.t * 8) * .1)));
+
+    // meteors
+    meteors.forEach(m => {
+      ctx.save(); ctx.translate(m.x, m.y); ctx.rotate(m.rot);
+      ctx.fillStyle = '#8d6e63'; ctx.beginPath();
+      for (let i = 0; i < 8; i++) {
+        const a = i / 8 * Math.PI * 2, rr = m.r * (0.8 + ((i * 37) % 5) / 20);
+        ctx.lineTo(Math.cos(a) * rr, Math.sin(a) * rr);
+      }
+      ctx.closePath(); ctx.fill();
+      ctx.fillStyle = '#6d4c41'; ctx.beginPath(); ctx.arc(m.r * .25, -m.r * .2, m.r * .25, 0, 7); ctx.fill();
+      ctx.restore();
+    });
+
+    // player ship
+    ctx.save(); ctx.translate(player.x, player.y);
+    ctx.fillStyle = '#ff8c42'; ctx.beginPath(); ctx.moveTo(-6, 14); ctx.lineTo(0, 24 + Math.random() * 6); ctx.lineTo(6, 14); ctx.fill();
+    ctx.fillStyle = '#4cc9f0'; ctx.beginPath(); ctx.moveTo(0, -20); ctx.lineTo(16, 16); ctx.lineTo(0, 9); ctx.lineTo(-16, 16); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = '#e8ecff'; ctx.beginPath(); ctx.arc(0, -2, 4, 0, 7); ctx.fill();
+    ctx.restore();
+
+    particles.forEach(p => { ctx.globalAlpha = p.life / .6; ctx.fillStyle = p.color; ctx.fillRect(p.x, p.y, 3, 3); });
+    ctx.globalAlpha = 1;
+  }
+
+  function drawStar(x, y, r) {
+    ctx.fillStyle = '#ffd166'; ctx.beginPath();
+    for (let i = 0; i < 10; i++) {
+      const a = -Math.PI / 2 + i * Math.PI / 5, rr = i % 2 ? r * .45 : r;
+      ctx.lineTo(x + Math.cos(a) * rr, y + Math.sin(a) * rr);
+    }
+    ctx.closePath(); ctx.fill();
+  }
+
+  function gameOver() {
+    running = false;
+    burst(player.x, player.y, '#ef476f'); draw();
+    $('hud').classList.add('hidden');
+    $('finalScore').textContent = Math.floor(score);
+    $('submitMsg').textContent = ''; $('submitMsg').className = 'msg';
+    $('submitBox').classList.remove('hidden'); $('submitBtn').disabled = false;
+    try { $('name').value = localStorage.getItem('sd_name') || ''; } catch (e) {}
+    show('over');
+  }
+
+  // ---------- scores ----------
+  let lastPosted = null;
+
+  async function fetchBoard() {
+    const res = await fetch(BOARD_URL + '?t=' + Date.now(), {cache: 'no-store'});
+    if (!res.ok) throw new Error('Leaderboard not available yet');
+    return res.json();
+  }
+
+  function ago(iso) {
+    const m = Math.round((Date.now() - new Date(iso)) / 60000);
+    if (!isFinite(m)) return '';
+    return m < 1 ? 'just now' : m < 60 ? m + ' min ago' : Math.round(m / 60) + ' hr ago';
+  }
+
+  async function showBoard() {
+    show('board');
+    const list = $('boardList'), msg = $('boardMsg');
+    list.innerHTML = '<li>Loading…</li>'; msg.textContent = ''; msg.className = 'msg';
+    try {
+      const data = await fetchBoard();
+      const scores = data.scores || [];
+      list.innerHTML = '';
+      if (!scores.length) list.innerHTML = '<li>No scores yet. Be the first!</li>';
+      scores.forEach(s => {
+        const li = document.createElement('li');
+        if (lastPosted && s.name === lastPosted.name && s.score === lastPosted.score) li.className = 'me';
+        const a = document.createElement('span'); a.textContent = s.name;
+        const b = document.createElement('span'); b.textContent = Number(s.score).toLocaleString();
+        li.append(a, b); list.append(li);
+      });
+      if (data.updated) msg.textContent = 'Updated ' + ago(data.updated) + '. New scores appear within about 10 minutes.';
+    } catch (e) {
+      list.innerHTML = '<li>Couldn’t load scores.</li>';
+      msg.textContent = e.message; msg.className = 'msg err';
+    }
+  }
+
+  $('submitBtn').onclick = () => {
+    const name = $('name').value.trim();
+    const msg = $('submitMsg');
+    if (!name) { msg.textContent = 'Enter a name first.'; msg.className = 'msg err'; return; }
+    try { localStorage.setItem('sd_name', name); } catch (e) {}
+    if (!FORM_URL) { msg.textContent = 'Score posting isn’t set up yet (no form link).'; msg.className = 'msg err'; return; }
+    const value = Math.floor(score), secs = Math.round(elapsed * 10) / 10;
+    const params = new URLSearchParams({Player: name, Score: value, Seconds: secs, Code: checkCode(value, secs)});
+    window.open(FORM_URL + (FORM_URL.includes('?') ? '&' : '?') + params.toString(), '_blank');
+    lastPosted = {name, score: value};
+    $('submitBox').classList.add('hidden');
+    msg.textContent = 'Tap Submit in the form that opened. Your score will show on the board within about 10 minutes.';
+    msg.className = 'msg good';
+  };
+
+  // ---------- UI wiring ----------
+  function show(id) {
+    ['start', 'over', 'board'].forEach(x => $(x).classList.toggle('hidden', x !== id));
+  }
+  $('playBtn').onclick = start; $('againBtn').onclick = start; $('boardPlay').onclick = start;
+  $('boardBtn').onclick = showBoard; $('boardBack').onclick = () => show('start');
+  $('name').addEventListener('keydown', e => { if (e.key === 'Enter') $('submitBtn').click(); });
+
+  window.addEventListener('keydown', e => {
+    if (['ArrowLeft', 'a', 'A'].includes(e.key)) keys.left = true;
+    if (['ArrowRight', 'd', 'D'].includes(e.key)) keys.right = true;
+  });
+  window.addEventListener('keyup', e => {
+    if (['ArrowLeft', 'a', 'A'].includes(e.key)) keys.left = false;
+    if (['ArrowRight', 'd', 'D'].includes(e.key)) keys.right = false;
+  });
+  const toX = e => e.clientX - canvas.getBoundingClientRect().left;
+  canvas.addEventListener('pointerdown', e => { pointerX = toX(e); });
+  canvas.addEventListener('pointermove', e => { if (pointerX !== null || e.pointerType === 'mouse') pointerX = toX(e); });
+  window.addEventListener('pointerup', () => { pointerX = null; });
+
+  if (!FORM_URL) $('modeNote').textContent = 'Score posting isn’t set up yet.';
+
+  reset(); draw();
+})();
+</script>
+</body>
+</html>
